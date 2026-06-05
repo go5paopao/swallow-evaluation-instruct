@@ -275,12 +275,45 @@ class EvaluationTracker:
                 )
         return details_datasets
 
+    @staticmethod
+    def _sanitize_dataset_for_parquet(dataset: Dataset) -> Dataset:
+        """フィールドを持たない struct を含む列を JSON 文字列に変換する。
+
+        max-samples で間引いた smoke 等では、サンプル全件で空 dict になる列
+        (例: ifbench の kwargs) があり、Arrow が struct<> (子フィールドなし) と推論して
+        Parquet 書き込みが ArrowNotImplementedError で失敗する。該当列だけを
+        json.dumps した文字列へ落として保存可能にする。
+        """
+        import pyarrow as pa
+
+        def contains_empty_struct(dtype: pa.DataType) -> bool:
+            if pa.types.is_struct(dtype):
+                if dtype.num_fields == 0:
+                    return True
+                return any(contains_empty_struct(dtype.field(i).type) for i in range(dtype.num_fields))
+            if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+                return contains_empty_struct(dtype.value_type)
+            return False
+
+        bad_columns = [
+            field.name for field in dataset.data.schema if contains_empty_struct(field.type)
+        ]
+        if not bad_columns:
+            return dataset
+        logger.warning(
+            f"Columns {bad_columns} contain empty struct types; serializing them to JSON strings for parquet."
+        )
+        return dataset.map(
+            lambda row: {column: json.dumps(row[column], ensure_ascii=False) for column in bad_columns}
+        )
+
     def save_details(self, date_id: str, details_datasets: dict[str, Dataset]):
         output_dir_details_sub_folder = self._get_details_sub_folder(date_id)
         self.fs.mkdirs(output_dir_details_sub_folder, exist_ok=True)
         logger.info(f"Saving details to {output_dir_details_sub_folder}")
         for task_name, dataset in details_datasets.items():
             output_file_details = output_dir_details_sub_folder / f"details_{task_name}_{date_id}.parquet"
+            dataset = self._sanitize_dataset_for_parquet(dataset)
             with self.fs.open(str(output_file_details), "wb") as f:
                 dataset.to_parquet(f)
 
