@@ -247,6 +247,14 @@ class JudgeLM:
     def __call_litellm(self, prompts):
         import litellm
 
+        # openai backend (__call_api) と同じ意味論: reasoning なし (None/"none") は 4096、
+        # reasoning あり (思考トークンが max_tokens を消費する) は 32768 を確保する。
+        # 512 のままだと reasoning モデルが思考で枠を使い切り、judge の評価文と
+        # "Rating: [[N]]" が出力される前に切断されてスコアのパースに失敗する。
+        max_tokens = 4096
+        if self.reasoning_effort is not None and self.reasoning_effort != "none":
+            max_tokens = 32768
+
         def __call_api(prompt):
             error_message = "ERROR: Failed to get response from the API."
             for _ in range(self.API_MAX_RETRY):
@@ -255,10 +263,21 @@ class JudgeLM:
                         "model": self.model,
                         "messages": prompt,
                         "response_format": {"type": "text"},
-                        "max_tokens": 512,
+                        "max_tokens": max_tokens,
                         "n": 1,
                         "caching": True,
                     }
+                    if self.reasoning_effort is not None:
+                        if self.model.startswith("openrouter/"):
+                            # litellm 1.72.6 の openrouter provider は reasoning_effort 未対応
+                            # (get_supported_openai_params に含まれない) ため、OpenRouter
+                            # ネイティブの reasoning パラメータを extra_body で直接渡す。
+                            kwargs["extra_body"] = {"reasoning": {"effort": self.reasoning_effort}}
+                        else:
+                            kwargs["reasoning_effort"] = self.reasoning_effort
+                            # litellm 1.72.6 のモデル能力表は gpt-5 系を知らず、そのままだと
+                            # UnsupportedParamsError になるため明示的に許可する。
+                            kwargs["allowed_openai_params"] = ["reasoning_effort"]
                     response = litellm.completion(**kwargs)
                     text = response.choices[0].message.content
                     if not text or text == error_message:
