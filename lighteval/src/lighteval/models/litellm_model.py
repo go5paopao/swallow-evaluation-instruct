@@ -50,7 +50,9 @@ from lighteval.tasks.requests import (
 )
 from lighteval.utils.imports import is_litellm_available
 from lighteval.models.utils import replace_none_content_with_reasoning_content
-from lighteval.models.vllm.utils import run_reasoning_extraction
+# 注: run_reasoning_extraction は lighteval.models.vllm.utils 経由で vllm を import する。
+# litellm エンドポイントは vllm 非搭載環境でも使うため、トップレベルではなく実使用箇所
+# (reasoning_parser 指定時のみ) で遅延 import する。
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +270,8 @@ class LiteLLMClient(LightevalModel):
                     for choice in response.choices:
                         # reasoning_parser が指定されていれば reasoning_content, content に分離
                         if self.reasoning_parser is not None:
+                            # 遅延 import: vllm 非搭載の評価イメージでも litellm 経路を動かすため。
+                            from lighteval.models.vllm.utils import run_reasoning_extraction
                             reasoning_content, parsed_content = run_reasoning_extraction(
                                 model_output=choice.message.content,
                                 reasoning_parser=self.reasoning_parser,

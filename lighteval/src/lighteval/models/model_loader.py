@@ -40,7 +40,12 @@ from lighteval.models.sglang.sglang_model import SGLangModel, SGLangModelConfig
 from lighteval.models.transformers.adapter_model import AdapterModel, AdapterModelConfig
 from lighteval.models.transformers.delta_model import DeltaModel, DeltaModelConfig
 from lighteval.models.transformers.transformers_model import TransformersModel, TransformersModelConfig
-from lighteval.models.vllm.vllm_model import VLLMModel, VLLMModelConfig
+try:
+    from lighteval.models.vllm.vllm_model import VLLMModel, VLLMModelConfig
+except ModuleNotFoundError:
+    # vllm 非搭載の評価イメージ (lighteval は litellm 経由で外部 vLLM に接続する構成)。
+    # vLLM 実体化は別イメージで行うため、ここでは None ガードして import 失敗を回避する。
+    VLLMModel = VLLMModelConfig = None
 from lighteval.utils.imports import (
     NO_LITELLM_ERROR_MSG,
     NO_SGLANG_ERROR_MSG,
@@ -102,7 +107,7 @@ def load_model(  # noqa: C901
     if isinstance(config, DummyModelConfig):
         return load_dummy_model(config=config, env_config=env_config)
 
-    if isinstance(config, VLLMModelConfig):
+    if VLLMModelConfig is not None and isinstance(config, VLLMModelConfig):
         return load_model_with_accelerate_or_default(config=config, env_config=env_config)
 
     if isinstance(config, SGLangModelConfig):
@@ -161,7 +166,7 @@ def load_model_with_accelerate_or_default(
         model = AdapterModel(config=config, env_config=env_config)
     elif isinstance(config, DeltaModelConfig):
         model = DeltaModel(config=config, env_config=env_config)
-    elif isinstance(config, VLLMModelConfig):
+    elif VLLMModelConfig is not None and isinstance(config, VLLMModelConfig):
         if not is_vllm_available():
             raise ImportError(NO_VLLM_ERROR_MSG)
         model = VLLMModel(config=config, env_config=env_config)
