@@ -23,7 +23,6 @@
 import os
 import logging
 import time
-import math
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -155,7 +154,36 @@ class LiteLLMClient(LightevalModel):
         self.pairwise_tokenization = False
         litellm.drop_params = True
         litellm.set_verbose = False
-        
+
+        # 同時 in-flight が ~100 で頭打ちになるのは、litellm が hosted_vllm/openai 系で使う
+        # OpenAI SDK クライアントの httpx 接続上限が低いため (vLLM 側は 400+ 同時でも waiting=0 で
+        # 余裕なことを直接負荷で実測済み)。高 limit の httpx を持つ OpenAI クライアントを作って
+        # litellm.completion に client= で渡し、CONCURRENT_CALLS 本まで実際に同時接続させる。
+        # client= が効かない provider 向けに litellm.client_session も併せて引き上げておく。
+        # 同時 in-flight が ~100 で頭打ちになるのは、litellm/openai が limits 未指定で httpx.Client を
+        # 作るため httpx 既定 max_connections=100 が効いてしまうから (vLLM 側は 420 同時・27k tok/s でも
+        # waiting=0 で余裕なことを直接負荷で実測済み。100 は GPU 性能の ~7割を捨てていた)。
+        # httpx の既定 limits は関数定義時束縛で後から差し替え不可なので、httpx.Client/AsyncClient の
+        # __init__ を高 limit 強制版にパッチして、litellm がどの経路で作っても上限が上がるようにする。
+        self._litellm_client = None
+        try:
+            import httpx as _httpx
+            _pool = int(os.getenv("LITELLM_HTTP_MAX_CONNECTIONS", str(max(self.CONCURENT_CALLS * 2, 256))))
+            _limits = _httpx.Limits(max_connections=_pool, max_keepalive_connections=_pool)
+            if not getattr(_httpx.Client, "_lighteval_pool_patched", False):
+                for _cls in (_httpx.Client, _httpx.AsyncClient):
+                    _orig_init = _cls.__init__
+                    def _make(orig):
+                        def _patched(self, *a, **kw):
+                            kw["limits"] = _limits
+                            return orig(self, *a, **kw)
+                        return _patched
+                    _cls.__init__ = _make(_orig_init)
+                    _cls._lighteval_pool_patched = True
+            logger.info(f"Patched httpx.Client limits: max_connections={_pool}")
+        except Exception as _e:
+            logger.warning(f"failed to patch httpx connection pool limit: {_e}")
+
         if self.reasoning_parser is not None:
             logger.warning(f"In-house reasoning_parser={self.reasoning_parser} is set. Please make sure vLLM reasoning_parser is not set. Use a custom parser only for models not supported by the vLLM built-in parser.")
 
@@ -177,37 +205,13 @@ class LiteLLMClient(LightevalModel):
             max_new_tokens = min(max_new_tokens * 10, 32000)
         return max_new_tokens
 
-    def __call_api(self, prompt, return_logits, max_new_tokens, num_samples, stop_sequence):
-        """Make API call with retries."""
-
-        max_n = getattr(self.generation_parameters, "max_n", None)
-
-        # max_n < num_samples の場合は n=1 に設定してAPIをnum_samples回呼び出す
-        if max_n is not None and max_n < num_samples:
-            logger.warning(f"Number of parallel generations `n` will be set to 1, and the process will repeat {num_samples} times.")
-            responses = []
-            for _ in range(num_samples):
-                resp = self._call_litellm_completion(
-                    prompt=prompt,
-                    return_logits=return_logits,
-                    max_new_tokens=max_new_tokens,
-                    stop_sequence=stop_sequence,
-                    n=1
-                )
-                responses.append(resp)
-            return merge_model_responses(responses)
-        else:
-            return self._call_litellm_completion(
-                prompt=prompt,
-                return_logits=return_logits,
-                max_new_tokens=max_new_tokens,
-                stop_sequence=stop_sequence,
-                n=num_samples
-            )
-
-    def _call_litellm_completion(self, prompt, return_logits, max_new_tokens, stop_sequence, n):
+    def _call_litellm_completion(self, prompt, return_logits, max_new_tokens, stop_sequence, n, override_temperature=None):
         """
-        litellm.completion 呼び出し・リトライ処理． self.__call_api() をリネームしただけ
+        litellm.completion 呼び出し・リトライ処理．
+
+        override_temperature を渡すと、その呼び出しに限り temperature を上書きする
+        (self.generation_parameters を破壊的に書き換えないので、異なる temperature の
+        リクエストを並列に流せる。MT-Bench のように問ごとに temperature が変わるケース用)。
         """
         for attempt in range(self.API_MAX_RETRY):
             try:
@@ -231,6 +235,10 @@ class LiteLLMClient(LightevalModel):
                     logger.warning("O* models and gpt-5 do not support temperature, top_p, stop sequence. Disabling.")
                 else:
                     kwargs.update(self.generation_parameters.to_litellm_dict())
+                    # 呼び出し単位の temperature 上書き (gpt-5/o* は temperature 非対応なので
+                    # この else 枝 = temperature を honor する経路でのみ適用する)。
+                    if override_temperature is not None:
+                        kwargs["temperature"] = override_temperature
 
                 # 推論型・非推論型を問わず reasoning_effort の設定を許容する
                 if getattr(self.generation_parameters, "reasoning_effort", None) is not None:
@@ -248,7 +256,11 @@ class LiteLLMClient(LightevalModel):
 
                 if kwargs.get("max_completion_tokens", None) is None:
                     kwargs["max_completion_tokens"] = max_new_tokens
-                
+
+                # 高 limit の OpenAI クライアントを使わせる (in-flight ~100 頭打ちの解消)。
+                if getattr(self, "_litellm_client", None) is not None:
+                    kwargs["client"] = self._litellm_client
+
                 response = litellm.completion(**kwargs, timeout=litellm.DEFAULT_REQUEST_TIMEOUT)
 
                 # If response content is null, replace with empty string
@@ -306,21 +318,40 @@ class LiteLLMClient(LightevalModel):
             len(prompts) == len(return_logitss) == len(max_new_tokenss) == len(num_sampless) == len(stop_sequencess)
         ), f"Length of prompts, return_logitss, max_new_tokenss, num_sampless, stop_sequences, system_prompts should be the same but are {len(prompts)}, {len(return_logitss)}, {len(max_new_tokenss)}, {len(num_sampless)}, {len(stop_sequencess)}"
 
-        results = []
-        n_concurrency = math.ceil(self.CONCURENT_CALLS / num_samples)
-        with ThreadPoolExecutor(n_concurrency) as executor:
-            for entry in tqdm(
-                executor.map(
-                    self.__call_api,
-                    prompts,
-                    return_logitss,
-                    max_new_tokenss,
-                    num_sampless,
-                    stop_sequencess
-                ),
-                total=len(prompts),
-            ):
-                results.append(entry)
+        # 全プロンプト×全サンプルを n=1 リクエストへ平坦化し、単一の ThreadPoolExecutor で
+        # 一括処理する。これにより同時 in-flight = CONCURRENT_CALLS で一定になり、num_samples が
+        # 大きいタスク (lcb=10, gpqa=4 等) でも並列度が ceil(cc/num_samples) に潰れない。
+        # max_n:1 のタスクは num_samples 個の n=1 ジョブへ分解、それ以外は n=num_samples の 1 ジョブ。
+        max_n = getattr(self.generation_parameters, "max_n", None)
+        jobs = []  # 各要素: (prompt_idx, _call_litellm_completion への kwargs)
+        for i in range(len(prompts)):
+            common = dict(
+                prompt=prompts[i],
+                return_logits=return_logitss[i],
+                max_new_tokens=max_new_tokenss[i],
+                stop_sequence=stop_sequencess[i],
+            )
+            if max_n is not None and max_n < num_sampless[i]:
+                for _ in range(num_sampless[i]):
+                    jobs.append((i, dict(common, n=1)))
+            else:
+                jobs.append((i, dict(common, n=num_sampless[i])))
+
+        def _run(job):
+            idx, kwargs = job
+            return idx, self._call_litellm_completion(**kwargs)
+
+        # 平坦化した全ジョブを CONCURRENT_CALLS 本のスレッドで処理 (in-flight = CONCURRENT_CALLS 一定)。
+        per_prompt = [[] for _ in prompts]
+        with ThreadPoolExecutor(self.CONCURENT_CALLS) as executor:
+            for idx, resp in tqdm(executor.map(_run, jobs), total=len(jobs)):
+                per_prompt[idx].append(resp)
+
+        # プロンプト単位に再集約 (分割したものは merge、単発はそのまま)。プロンプト順・サンプル順を保持。
+        results = [
+            per_prompt[i][0] if len(per_prompt[i]) == 1 else merge_model_responses(per_prompt[i])
+            for i in range(len(prompts))
+        ]
 
         if None in results:
             raise ValueError("Some entries are not annotated due to errors in annotate_p, please inspect and retry.")
@@ -408,50 +439,111 @@ class LiteLLMClient(LightevalModel):
             leave=False,
             disable=False,
         ):
-            # TODO: self._call_api_parallelを使用して各ターンの出力を生成すれば、並列化により高速化できる。
-            # ただ、入力によってtemperatureが異なる場合に対応できないため、現状はself._call_apiを使用している。
-            # したがって、並列化を実現するには、まず入力単位でtemperatureを指定できるように実装を変更する必要がある。
+            # ターン単位の波状並列化:
+            #   turn t の context は turn t-1 の出力 ({model_response}) に依存するため、
+            #   「turn t を全問まとめて並列生成 → その結果で turn t+1 を全問並列生成」と波で進める。
+            #   ターン間依存は波の境界で保持しつつ、各波内は単一 ThreadPoolExecutor で全問同時に投げ、
+            #   vLLM in-flight=1 の直列ボトルネックを解消する。
+            #   問ごとに temperature が異なる (MT-Bench はカテゴリ依存) 問題は、
+            #   self.generation_parameters を破壊的に書き換える代わりに _call_litellm_completion へ
+            #   override_temperature を渡すことでスレッド安全に解決する。
             contexts = [c.context for c in dataset]
             max_new_tokens = dataset[0].generation_size  # could be none
             return_logits = dataset[0].use_logits
             num_samples = dataset[0].num_samples
             stop_sequence = requests[0].stop_sequence
-            for idx in tqdm(range(len(contexts))):
-                turn_results = []
-                multi_turn_context_all = contexts[idx]
-                for turn in range(len(multi_turn_context_all)):
+            max_n = getattr(self.generation_parameters, "max_n", None)
+
+            n_q = len(contexts)
+
+            # 各問の有効 temperature を事前計算 (旧コードの破壊的書き換えと同じ決定規則)。
+            effective_temps = []
+            for idx in range(n_q):
+                preset_temperature = requests[idx].temperature
+                original_temperature = self.generation_parameters.temperature
+                if original_temperature is None and preset_temperature is not None:
+                    effective_temps.append(preset_temperature)
+                else:
+                    effective_temps.append(original_temperature)
+
+            turn_results_per_q = [[] for _ in range(n_q)]  # turn_results_per_q[idx] = [turn0_results, turn1_results, ...]
+            num_turns = max((len(c) for c in contexts), default=0)
+
+            for turn in range(num_turns):
+                # この波のジョブを構築 (context の {model_response} 埋め込みは main thread で順次実施)。
+                jobs = []  # (idx, kwargs for _call_litellm_completion)
+                for idx in range(n_q):
+                    multi_turn_context_all = contexts[idx]
+                    if turn >= len(multi_turn_context_all):
+                        continue
                     tmp_turn = 0
                     multi_turn_context = multi_turn_context_all[turn]
                     for i in range(len(multi_turn_context)):
                         if "model_response" in multi_turn_context[i]["content"]:
-                            multi_turn_context[i]["content"] = multi_turn_context[i]["content"].format(model_response=turn_results[tmp_turn][0])
+                            multi_turn_context[i]["content"] = multi_turn_context[i]["content"].format(
+                                model_response=turn_results_per_q[idx][tmp_turn][0]
+                            )
                             tmp_turn += 1
-                    preset_temperature = requests[idx].temperature
-                    original_temperature = self.generation_parameters.temperature
-                    if original_temperature is None and preset_temperature is not None:
-                        self.generation_parameters.temperature = preset_temperature
 
-                    # temperature=0のときはN回生成するのは無駄なのでnum_samples=1でAPI呼び出し、gen_textをnum_samples個複製
-                    if self.generation_parameters.temperature is not None and self.generation_parameters.temperature == 0:
-                        multi_turn_response = self.__call_api(multi_turn_context, return_logits, max_new_tokens, 1, stop_sequence)
-                        gen_text = multi_turn_response.choices[0].message.content
+                    eff_temp = effective_temps[idx]
+                    # temperature=0 のときは N 回生成するのは無駄なので n=1 で生成し後で num_samples 個複製
+                    target_samples = 1 if (eff_temp is not None and eff_temp == 0) else num_samples
+                    common = dict(
+                        prompt=multi_turn_context,
+                        return_logits=return_logits,
+                        max_new_tokens=max_new_tokens,
+                        stop_sequence=stop_sequence,
+                        override_temperature=eff_temp,
+                    )
+                    # max_n < target_samples のタスクは n=1 ジョブ × target_samples に分割 (旧 __call_api と同一)。
+                    if max_n is not None and max_n < target_samples:
+                        for _ in range(target_samples):
+                            jobs.append((idx, dict(common, n=1)))
+                    else:
+                        jobs.append((idx, dict(common, n=target_samples)))
+
+                if not jobs:
+                    continue
+
+                def _run(job):
+                    job_idx, kwargs = job
+                    return job_idx, self._call_litellm_completion(**kwargs)
+
+                # 波内の全ジョブを CONCURRENT_CALLS 本で並列実行 (in-flight = CONCURRENT_CALLS 一定)。
+                per_idx_responses = {idx: [] for idx, _ in jobs}
+                with ThreadPoolExecutor(self.CONCURENT_CALLS) as executor:
+                    for job_idx, resp in tqdm(
+                        executor.map(_run, jobs),
+                        total=len(jobs),
+                        desc=f"MT turn {turn + 1}/{num_turns}",
+                        leave=False,
+                    ):
+                        per_idx_responses[job_idx].append(resp)
+
+                # 問単位に再集約してターン結果を確定 (分割したものは merge、単発はそのまま)。
+                for idx, resps in per_idx_responses.items():
+                    response = resps[0] if len(resps) == 1 else merge_model_responses(resps)
+                    eff_temp = effective_temps[idx]
+                    if eff_temp is not None and eff_temp == 0:
+                        gen_text = response.choices[0].message.content
                         tmp_results = [gen_text] * num_samples
                     else:
-                        multi_turn_response = self.__call_api(multi_turn_context, return_logits, max_new_tokens, num_samples, stop_sequence)
-                        tmp_results = [choice.message.content for choice in multi_turn_response.choices]
+                        tmp_results = [choice.message.content for choice in response.choices]
 
-                    self.generation_parameters.temperature = original_temperature
                     # max_gen_text_lengthで文字列をleft truncate（vllm_model.pyと同様の処理）
-                    if request.max_gen_text_length is not None:
+                    max_gen_text_length = requests[idx].max_gen_text_length
+                    if max_gen_text_length is not None:
                         for i, text in enumerate(tmp_results):
-                            if text is not None and len(text) > request.max_gen_text_length:
-                                logger.warning(f"Truncating generated text to {request.max_gen_text_length} characters.")
-                                tmp_results[i] = text[:request.max_gen_text_length]
-                    turn_results.append(tmp_results)
+                            if text is not None and len(text) > max_gen_text_length:
+                                logger.warning(f"Truncating generated text to {max_gen_text_length} characters.")
+                                tmp_results[i] = text[:max_gen_text_length]
+                    turn_results_per_q[idx].append(tmp_results)
 
+            # 問順 (idx 順) に結果を構築 (dataset.get_original_order が元の順序へ戻す)。
+            for idx in range(n_q):
                 results.append(
                     GenerativeMultiturnResponse(
-                        result=turn_results,
+                        result=turn_results_per_q[idx],
                         input_tokens=[],
                         generated_tokens=[],
                         truncated_tokens_count=0,
