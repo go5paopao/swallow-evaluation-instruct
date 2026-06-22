@@ -216,6 +216,7 @@ class DetailsLogger:
         gold_index: list = field(default_factory=list)
         metrics: dict = field(default_factory=dict)
         specifics: dict = field(default_factory=dict)
+        reasoning_content: list = field(default_factory=list)
 
     @dataclass
     class CompiledDetail:
@@ -317,7 +318,7 @@ class DetailsLogger:
     )
     compiled_details_over_all_tasks: CompiledDetailOverAllTasks = field(default_factory=CompiledDetailOverAllTasks)
 
-    def log(
+    def log(  # noqa: C901
         self,
         task_name: str,
         task: LightevalTask,
@@ -338,6 +339,12 @@ class DetailsLogger:
                 prompt passed to the judge and the judgement for the current sample when using llm-as-judge metric.
         """
         detail = self.Detail()
+        reasoning_content = [
+            reasoning
+            for output in outputs
+            for reasoning in as_list(getattr(output, "reasoning_content", None) or [])
+        ]
+        detail.reasoning_content = reasoning_content
         detail.example = doc.query
         detail.instruction = doc.instruction
         detail.full_prompt = doc.ctx
@@ -395,7 +402,9 @@ class DetailsLogger:
             detail.gold_index = as_list(doc.gold_index)
             pred_saved = True
 
-        detail.specifics = doc.specific
+        detail.specifics = {**(doc.specific or {})}
+        if reasoning_content:
+            detail.specifics["reasoning_content"] = reasoning_content
 
         if not pred_saved:
             raise NotImplementedError(
@@ -559,7 +568,7 @@ class MetricsLogger:
             if len(list_of_subtasks) > 1:
                 metrics = list(self.metric_aggregated[list_of_subtasks[0]].keys())
                 self.metric_aggregated[average_task] = {
-                    metric: sum([self.metric_aggregated[k][metric] for k in list_of_subtasks]) / len(list_of_subtasks)
+                    metric: sum(self.metric_aggregated[k][metric] for k in list_of_subtasks) / len(list_of_subtasks)
                     for metric in metrics
                 }
 
