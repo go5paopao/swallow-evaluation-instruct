@@ -409,14 +409,13 @@ class LiteLLMClient(LightevalModel):
                 # In empty responses, the model should return an empty string instead of None
                 result = ["" if text is None else text for text in result]
 
-                if self.reasoning_parser is not None:
-                    tmp_reasonings = [
-                        getattr(choice.message, "reasoning_content", None) or None
-                        for choice in response.choices
-                    ]
-                    reasoning_content = tmp_reasonings if any(tmp_reasonings) else None
-                else:
-                    reasoning_content = None
+                # vLLM サーバーが reasoning_content を native に返す場合はそのまま収集する。
+                # client 側の reasoning_parser 設定有無に依存しない（server-side extraction で十分）。
+                tmp_reasonings = [
+                    getattr(choice.message, "reasoning_content", None) or None
+                    for choice in response.choices
+                ]
+                reasoning_content = tmp_reasonings if any(tmp_reasonings) else None
 
                 cur_response = GenerativeResponse(
                     result=result,
@@ -548,16 +547,14 @@ class LiteLLMClient(LightevalModel):
                     if eff_temp is not None and eff_temp == 0:
                         gen_text = response.choices[0].message.content
                         tmp_results = [gen_text] * num_samples
-                        if self.reasoning_parser is not None:
-                            gen_reasoning = getattr(response.choices[0].message, "reasoning_content", None) or None
-                            tmp_reasonings: list[str | None] = [gen_reasoning] * num_samples
+                        gen_reasoning = getattr(response.choices[0].message, "reasoning_content", None) or None
+                        tmp_reasonings: list[str | None] = [gen_reasoning] * num_samples
                     else:
                         tmp_results = [choice.message.content for choice in response.choices]
-                        if self.reasoning_parser is not None:
-                            tmp_reasonings = [
-                                getattr(choice.message, "reasoning_content", None) or None
-                                for choice in response.choices
-                            ]
+                        tmp_reasonings = [
+                            getattr(choice.message, "reasoning_content", None) or None
+                            for choice in response.choices
+                        ]
 
                     # max_gen_text_lengthで文字列をleft truncate（vllm_model.pyと同様の処理）
                     max_gen_text_length = requests[idx].max_gen_text_length
@@ -567,15 +564,17 @@ class LiteLLMClient(LightevalModel):
                                 logger.warning(f"Truncating generated text to {max_gen_text_length} characters.")
                                 tmp_results[i] = text[:max_gen_text_length]
                     turn_results_per_q[idx].append(tmp_results)
-                    if self.reasoning_parser is not None:
-                        turn_reasoning_per_q[idx].append(tmp_reasonings)
+                    turn_reasoning_per_q[idx].append(tmp_reasonings)
 
             # 問順 (idx 順) に結果を構築 (dataset.get_original_order が元の順序へ戻す)。
             for idx in range(n_q):
+                has_reasoning = any(
+                    r for trs in turn_reasoning_per_q[idx] for r in trs
+                )
                 results.append(
                     GenerativeMultiturnResponse(
                         result=turn_results_per_q[idx],
-                        reasoning_content=turn_reasoning_per_q[idx] if self.reasoning_parser is not None else None,
+                        reasoning_content=turn_reasoning_per_q[idx] if has_reasoning else None,
                         input_tokens=[],
                         generated_tokens=[],
                         truncated_tokens_count=0,
