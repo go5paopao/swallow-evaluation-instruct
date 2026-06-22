@@ -271,6 +271,7 @@ class VLLMModel(LightevalModel):
             turn_results: list[str] = []
             turn_inputs: list[list[int]] = []  # 各ターンの入力 token ids
             turn_gen_ids: list[list[int]] = []  # 各ターンの生成 token ids
+            all_turn_reasoning_contents: list = []  # 全ターン × サンプルの reasoning
 
             prev_generation = ""
             for i, multi_turn_context in enumerate(request.context):
@@ -369,11 +370,12 @@ class VLLMModel(LightevalModel):
                 turn_results.append(gen_texts)
                 turn_inputs.append(inputs[0])
                 turn_gen_ids.append(gen_ids_list)
+                all_turn_reasoning_contents.append(gen_reasoning_contents)
 
             results.append(
                 GenerativeMultiturnResponse(
                     result=turn_results,
-                    reasoning_content=None if self._config.reasoning_parser is None else gen_reasoning_contents,
+                    reasoning_content=None if self._config.reasoning_parser is None else all_turn_reasoning_contents,
                     input_tokens=turn_inputs,
                     generated_tokens=turn_gen_ids,
                     truncated_tokens_count=0,
